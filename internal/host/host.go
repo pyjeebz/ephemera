@@ -49,6 +49,8 @@ type Server struct {
 	mu        sync.Mutex
 	sandboxes map[string]*entry
 	conns     map[*conn]struct{} // open connections to central servers
+	// retryWaits overrides expireRetry and expireRetryMax, for tests.
+	retryWaits *[2]time.Duration
 }
 
 type entry struct {
@@ -67,6 +69,18 @@ type entry struct {
 // keepExpired is how long the record of an expired sandbox waits to be
 // collected by a DELETE.
 const keepExpired = time.Hour
+
+// expireRetry is how long the host waits before it tries again to destroy
+// a sandbox that reached its maximum lifetime, doubling each time up to
+// expireRetryMax.
+const (
+	expireRetry    = 5 * time.Second
+	expireRetryMax = time.Minute
+)
+
+// errUnsigned is a sandbox that was destroyed but whose record could not
+// be signed. Destroying it again can't change that.
+var errUnsigned = errors.New("the sandbox's record could not be signed")
 
 // note adds to a sandbox's record.
 func (s *Server) note(id string, f func(*api.Record)) {
@@ -179,13 +193,7 @@ func (s *Server) Create(ctx context.Context, req api.HostCreateRequest) error {
 		return fmt.Errorf("create sandbox: %w", err)
 	}
 	if life := s.lifetime(req.Spec); life > 0 {
-		id := req.ID
-		t := time.AfterFunc(life, func() { s.expire(id) })
-		s.mu.Lock()
-		if e, ok := s.sandboxes[id]; ok {
-			e.expiry = t
-		}
-		s.mu.Unlock()
+		s.armExpiry(req.ID, life, 0)
 	}
 	s.log().Info("sandbox created", "sandbox", req.ID, "image", req.Spec.Image, "network", req.Spec.Network)
 	return nil
@@ -509,21 +517,39 @@ func (s *Server) finish(ctx context.Context, id, how string) (*api.SignedRecord,
 	}
 	rec.Destroyed, rec.Ended, rec.DiskDeleted = time.Now().UTC(), how, true
 	if s.Key == nil {
-		return nil, errors.New("host has no signing key")
+		return nil, fmt.Errorf("%w: host has no signing key", errUnsigned)
 	}
 	sr, err := record.Sign(s.Key, rec)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errUnsigned, err)
 	}
 	return &sr, nil
 }
 
 // expire destroys a sandbox that reached its maximum lifetime, and keeps
-// its record for a while so the CLI can still collect it.
-func (s *Server) expire(id string) {
+// its record for a while so the CLI can still collect it. A destroy that
+// fails is tried again, later each time, for as long as the sandbox is
+// there: one failure must not lift the limit. attempt counts the failures
+// so far.
+func (s *Server) expire(id string, attempt int) {
 	sr, err := s.finish(context.Background(), id, "expired")
+	if errors.Is(err, errUnsigned) {
+		// The sandbox is gone; only its record is missing.
+		s.log().Error("expired sandbox destroyed, but its record could not be signed", "sandbox", id, "err", err)
+		time.AfterFunc(keepExpired, func() { s.forget(id) })
+		return
+	}
 	if err != nil {
-		s.log().Error("expire", "sandbox", id, "err", err)
+		if !s.has(id) {
+			return // destroyed some other way meanwhile
+		}
+		first, most := expireRetry, expireRetryMax
+		if s.retryWaits != nil {
+			first, most = s.retryWaits[0], s.retryWaits[1]
+		}
+		wait := min(first<<min(attempt, 10), most)
+		s.log().Error("expire failed; trying again", "sandbox", id, "in", wait, "err", err)
+		s.armExpiry(id, wait, attempt+1)
 		return
 	}
 	s.mu.Lock()
@@ -534,6 +560,30 @@ func (s *Server) expire(id string) {
 	s.log().Info("sandbox expired", "sandbox", id)
 	s.tellEnded(id, sr)
 	time.AfterFunc(keepExpired, func() { s.forget(id) })
+}
+
+// armExpiry destroys a sandbox after d, as its attempt+1st try.
+func (s *Server) armExpiry(id string, d time.Duration, attempt int) {
+	t := time.AfterFunc(d, func() { s.expire(id, attempt) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.sandboxes[id]
+	if !ok {
+		t.Stop()
+		return
+	}
+	if e.expiry != nil {
+		e.expiry.Stop()
+	}
+	e.expiry = t
+}
+
+// has reports whether the host still has the sandbox in its table.
+func (s *Server) has(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.sandboxes[id]
+	return ok
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
