@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A malformed `--allow` entry passed the central server's checks and failed on the host, so the create answered 502 after storing a run. The entry check now runs when the spec is validated, so a bad entry gets 400 before anything is stored. Valid entries behave as before.
+- A plain-HTTP request through a sandbox's egress proxy could hang for the life of the host agent when the far server accepted the connection and then sent nothing. Each read and write of a forwarded request now has a 2-minute idle limit, set again before each one, so a transfer that keeps moving still completes. HTTPS tunnels are unchanged.
+- When a Firecracker process didn't exit within 10 seconds of being killed, its sandbox's jail, cgroup and disk were left behind. They're now removed anyway, and the VM's jailer user ID stays reserved until the process exits, so no new VM can share it.
+- A sandbox whose host failed to destroy it when its token used up the day's minutes was reported as ended at `limit` and stopped counting minutes while it still ran. The enforcer now keeps the record and tries again on its next tick while the host is connected, and drops the record only when the host is offline, as `DELETE /v1/sandboxes/{id}` already did; the host's next heartbeat destroys a sandbox the server no longer knows.
+
 ## v0.4.0 (2026-11-27)
 
 Upgrade in any order: v0.3 CLIs, central servers and hosts work with v0.4 ones. A sandbox with no network names what it tried once both its host and the CLI are on v0.4.0. Expired sandboxes end at once on a v0.4.0 central server, with hosts on v0.3.0 or later. `GET /v1/runs` has a new `end_reason`, `expired`: code that reads end reasons should expect it.
@@ -22,10 +31,6 @@ Upgrade in any order: v0.3 CLIs, central servers and hosts work with v0.4 ones. 
 ## v0.3.0 (2026-11-26)
 
 Upgrade in any order: v0.2 CLIs, central servers and hosts work with v0.3 ones. Run results (exit codes and connection counts) appear for a host's runs once that host is on v0.3.0; `api.ephemera.run` already runs this release's server. Upgrading a host rebuilds its guest image.
-
-### Fixed
-
-- A sandbox whose host failed to destroy it when the token hit `MaxMinutesPerDay` was reported as ended at `limit` and stopped counting minutes while it still ran. The enforcer now keeps the record and tries again on its next tick while the host is connected, and drops the record only when the host is offline, as `DELETE /v1/sandboxes/{id}` already did; the host's next heartbeat destroys a sandbox the server no longer knows.
 
 ### Added
 
